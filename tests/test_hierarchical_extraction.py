@@ -7,6 +7,7 @@ from app.services.document_section_parser import (
     parse_heading_prefix,
     build_hierarchy_tree,
     parse_docx_document_sections,
+    parse_pdf_document_sections,
 )
 
 
@@ -401,3 +402,18 @@ def test_document_with_different_heading_structure():
     assert part_b.children[0].title == "Hot Works"
     assert part_b.children[1].number == "II"
     assert part_b.children[1].title == "Confined Space"
+
+
+def test_parse_pdf_document_sections():
+    import os
+    pdf_path = os.path.join("Alldoc", "Site Safety Plan", "Site Safety Plan - Builder NSW.pdf")
+    if not os.path.exists(pdf_path):
+        return
+
+    with open(pdf_path, "rb") as f:
+        res = parse_pdf_document_sections(f)
+
+    assert res.documentTitle
+    assert len(res.sections) > 0
+    assert len(res.tableOfContents) > 0
+    assert any("WHS Policy" in s.title for s in res.sections)

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+from app.schemas.render_document import OrganizationLogo
+
 
 class RenderHazard(BaseModel):
     hazard: str
@@ -42,3 +44,4 @@ class RenderSwmsRequest(BaseModel):
     companyName: str | None = None
     steps: list[RenderStep] = Field(min_length=1)
     legislation: RenderLegislation | None = None
+    organizationLogo: OrganizationLogo | None = None

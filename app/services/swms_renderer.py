@@ -14,6 +14,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from app.exceptions import DocumentRenderError
 from app.schemas.render import RenderLegislation, RenderSwmsRequest
+from app.services.document_branding import apply_header_logo
 
 DEFAULT_TEMPLATE_PATH = (
     Path(__file__).resolve().parents[2] / "templates" / "swms-hrcw-risk-columns.docx"
@@ -1017,6 +1018,7 @@ def render_swms_document_bytes(
     _fill_header_table(document, request)
     _fill_legislation_section(document, request)
     _fill_steps_table(document, request)
+    apply_header_logo(document, request.organizationLogo)
 
     buffer = io.BytesIO()
     document.save(buffer)

@@ -6,6 +6,7 @@ import io
 import re
 from typing import BinaryIO
 
+import pdfplumber
 from docx import Document
 from docx.opc.exceptions import PackageNotFoundError
 from docx.oxml.ns import qn
@@ -150,6 +151,8 @@ KNOWN_SMP_SECTION_NAMES = {
     "document control and review",
     "definitions",
     "scope",
+    "disclaimer",
+    "copyright",
     "purpose",
     "appendices",
     "appendix",
@@ -257,7 +260,7 @@ def parse_heading_prefix(text: str) -> tuple[str | None, str, int, str]:
     if not m_u_roman:
         # Also allow space separation if followed by capitalized word and not English pronoun phrase
         m_u_roman_sp = re.match(
-            r"^(I|II|III|IV|V|VI|VII|VIII|IX|X|XI|XII|XIII|XIV|XV|XVI|XVII|XVIII|XIX|XX)\s+([A-Z][a-zA-Z\s]{2,})$",
+            r"^(I|II|III|IV|V|VI|VII|VIII|IX|X|XI|XII|XIII|XIV|XV|XVI|XVII|XVIII|XIX|XX)\s+([A-Z][a-zA-Z0-9\s,\-&/]{2,})$",
             raw,
         )
         if m_u_roman_sp:
@@ -297,7 +300,7 @@ def parse_heading_prefix(text: str) -> tuple[str | None, str, int, str]:
     # Uppercase single letter (e.g. "A Scope", "A. Scope", "B - Responsibilities", "A) Purpose")
     m_u_alpha = re.match(r"^([A-Z])\s*[\.\-\:\)]\s+(.+)$", raw)
     if not m_u_alpha:
-        m_u_alpha_sp = re.match(r"^([A-Z])\s+([A-Z][a-zA-Z\s]{2,})$", raw)
+        m_u_alpha_sp = re.match(r"^([A-Z])\s+([A-Z][a-zA-Z0-9\s,\-&/]{2,})$", raw)
         if m_u_alpha_sp:
             rest = m_u_alpha_sp.group(2).strip()
             # If letter is "A", check that it's a short title and not a common sentence
@@ -491,61 +494,71 @@ def _is_likely_heading(
     text = el["text"].strip()
     style = el.get("style", "")
     is_bold = el.get("is_bold", False)
-    font_size = el.get("font_size", 11.0)
-    ilvl = el.get("ilvl")
 
     num, title, depth, pat_type = parse_heading_prefix(text)
     norm_title = re.sub(r"[^\w\s]", "", title).strip().lower()
     norm_style = re.sub(r"[\s\-_]", "", style.lower())
-    is_heading_style = norm_style.startswith("heading") or norm_style in {"1", "2", "3", "4", "title"}
+    is_heading_style = norm_style.startswith("heading") or bool(re.match(r"^h[1-4]$", norm_style))
 
     # 1. Negative filters: definitely not a heading
-    if len(text) > 180 and not is_heading_style:
+    if not text:
         return False, None, text, 1, 0.0, False
+
+    # Intro phrases ending in colons (e.g. "We are committed to:", "In implementing this policy, we will:")
+    if text.endswith(":"):
+        return False, None, text, 1, 0.0, False
+
+    # List styles are body content / bullet lists, never headings
+    if any(ls in norm_style for ls in ("list", "bullet")):
+        return False, None, text, 1, 0.0, False
+
+    # Headings should not be overly long sentences
+    if len(text) > 130 and not is_heading_style:
+        return False, None, text, 1, 0.0, False
+
     if text.startswith(("- ", "• ", "* ")) and not is_heading_style:
         return False, None, text, 1, 0.0, False
-    # Multi-sentence paragraphs ending in periods (unless explicitly a heading style)
-    if not is_heading_style:
-        if num is None and ". " in text and not text.endswith("."):
-            return False, None, text, 1, 0.0, False
-        if num is not None and ". " in title and not title.endswith("."):
-            return False, None, text, 1, 0.0, False
+
+    # Full sentence paragraphs ending in periods are body text/list items, not headings
+    if text.endswith(".") and not is_heading_style:
+        return False, None, text, 1, 0.0, False
+
+    # Numbered sentences in normal/body text with > 7 words are list items, not chapter headings
+    if num is not None and not is_heading_style and len(title.split()) > 7:
+        return False, None, text, 1, 0.0, False
 
     # 2. Signal A: Direct match with verified Table of Contents entry
     if norm_title in toc_titles or (num and norm_title in toc_titles):
         return True, num, title, depth, 1.0, False
 
-    # 3. Signal B: Word Heading Style (support "Heading1", "Heading 1", "Heading_1", etc.)
-    if "heading1" in norm_style or norm_style == "1":
-        return True, num, title, 1, 0.98, False
-    if "heading2" in norm_style or norm_style == "2":
-        return True, num, title, 2, 0.98, False
-    if "heading3" in norm_style or norm_style == "3":
-        return True, num, title, 3, 0.98, False
-    if "heading4" in norm_style or norm_style == "4":
-        return True, num, title, 4, 0.98, False
-    if "title" in norm_style:
-        return True, num, title, 1, 0.95, False
+    # 3. Signal B: Word Heading Style (e.g. "Heading 1", "Heading 2", etc.)
+    if is_heading_style:
+        level = depth
+        if "heading1" in norm_style or norm_style == "1":
+            level = max(1, depth)
+        elif "heading2" in norm_style or norm_style == "2":
+            level = max(2, depth)
+        elif "heading3" in norm_style or norm_style == "3":
+            level = max(3, depth)
+        elif "heading4" in norm_style or norm_style == "4":
+            level = max(4, depth)
+        return True, num, title, level, 0.98, False
 
-    # 4. Signal C: Word list numbering level (w:numPr)
-    if ilvl is not None:
-        target_level = ilvl + 1
-        return True, num, title, target_level, 0.92, False
-
-    # 5. Signal D: Explicit numbering pattern
-    if num is not None:
-        # Check title formatting: title must start with uppercase letter/symbol and not be full sentence
-        if title and (title[0].isupper() or title[0].isdigit() or title[0] in {"[", "("}):
-            return True, num, title, depth, 0.90, False
-
-    # 6. Signal E: Unnumbered standard heading (e.g. "Introduction", "Emergency Numbers and General Information")
-    if norm_title in KNOWN_SMP_SECTION_NAMES:
+    # 4. Signal C: Standard unnumbered SMP sections (e.g. Introduction, Scope, Disclaimer, Copyright)
+    if norm_title in KNOWN_SMP_SECTION_NAMES and len(text) < 70:
         return True, None, title, 1, 0.88, False
 
-    # 7. Signal F: Strong formatting signals (bold + larger font or uppercase + short line)
-    if is_bold and len(text) < 70 and not text.endswith("."):
+    # 5. Signal D: Explicit numbered heading (e.g. "1.1 General Policy")
+    if num is not None and depth <= 3:
+        if title and (title[0].isupper() or title[0].isdigit()) and len(title.split()) <= 8:
+            return True, num, title, depth, 0.90, False
+
+    # 6. Signal E: Strong formatting signals for unnumbered titles (bold + short line, not ending in period)
+    if is_bold and len(text) < 60 and not text.endswith("."):
         if text.isupper() or title.istitle():
-            return True, None, title, 1, 0.75, True
+            # Check it's not a common sentence
+            if len(title.split()) <= 6:
+                return True, None, title, 1, 0.75, True
 
     return False, None, text, 1, 0.0, False
 
@@ -766,3 +779,238 @@ def parse_docx_document_sections(file_obj: BinaryIO) -> ParsedDocumentSectionsRe
 def parse_docx_sections_bytes(content: bytes) -> ParsedDocumentSectionsResponse:
     """Entry point for parsing raw bytes into document sections."""
     return parse_docx_document_sections(io.BytesIO(content))
+
+
+SEPARATOR_RE = re.compile(r"^[\s_\-\.\=\*]{3,}$")
+HEADER_FOOTER_RE = re.compile(r"^(?:page\s+\d+|\d+\s+of\s+\d+|site\s+safety\s+plan\s+-\s+.*|\d+)$", re.IGNORECASE)
+
+
+def _bbox_intersects(w: dict, bbox: tuple[float, float, float, float]) -> bool:
+    """Checks whether word w bounding box intersects table bounding box."""
+    return not (w["x1"] <= bbox[0] or w["x0"] >= bbox[2] or w["bottom"] <= bbox[1] or w["top"] >= bbox[3])
+
+
+def parse_pdf_document_sections(file_obj: BinaryIO) -> ParsedDocumentSectionsResponse:
+    """
+    Extracts document sections, subsections hierarchy, and General Information fields
+    from an uploaded PDF file.
+    """
+    try:
+        pdf = pdfplumber.open(file_obj)
+    except Exception as exc:
+        raise CorruptFileError(
+            "Unable to read PDF file",
+            detail=f"{type(exc).__name__}: {exc}",
+        ) from exc
+
+    try:
+        raw_elements: list[dict] = []
+        doc_title: str | None = None
+
+        for page_idx, page in enumerate(pdf.pages):
+            page_num = page_idx + 1
+            tables = page.find_tables()
+            t_bboxes = [t.bbox for t in tables]
+
+            page_elements: list[dict] = []
+
+            # 1. Process tables
+            for t in tables:
+                rows = t.extract()
+                if not rows:
+                    continue
+                cleaned_rows: list[list[str]] = []
+                for r in rows:
+                    if not r:
+                        continue
+                    cells = [str(c).strip() if c is not None else "" for c in r]
+                    if any(cells):
+                        cleaned_rows.append(cells)
+                if cleaned_rows:
+                    table_text = "\n".join(" | ".join(c for c in r if c) for r in cleaned_rows)
+                    page_elements.append({
+                        "type": "table",
+                        "text": table_text,
+                        "rows": cleaned_rows,
+                        "top": t.bbox[1],
+                        "page_number": page_num,
+                    })
+
+            # 2. Process non-table words
+            words = page.extract_words(extra_attrs=["fontname", "size"]) or []
+            non_table_words = [w for w in words if not any(_bbox_intersects(w, tb) for tb in t_bboxes)]
+
+            # Group into visual lines
+            lines: list[list[dict]] = []
+            curr: list[dict] = []
+            curr_top: float | None = None
+            for w in non_table_words:
+                if curr_top is None or abs(w["top"] - curr_top) < 3.5:
+                    curr.append(w)
+                    curr_top = w["top"]
+                else:
+                    lines.append(curr)
+                    curr = [w]
+                    curr_top = w["top"]
+            if curr:
+                lines.append(curr)
+
+            for line_words in lines:
+                text = " ".join(w["text"] for w in line_words).strip()
+                if not text:
+                    continue
+                if SEPARATOR_RE.match(text):
+                    continue
+                if HEADER_FOOTER_RE.match(text) and len(text) < 30:
+                    continue
+
+                is_bold = any("bold" in w.get("fontname", "").lower() for w in line_words)
+                max_size = max(w.get("size", 11.0) for w in line_words)
+                line_top = min(w["top"] for w in line_words)
+
+                # Capture title from first page if present
+                if page_num == 1 and not doc_title and len(text) < 120:
+                    num_check, _, _, _ = parse_heading_prefix(text)
+                    if not num_check and "safety plan" in text.lower():
+                        doc_title = text
+
+                page_elements.append({
+                    "type": "paragraph",
+                    "text": text,
+                    "is_bold": is_bold,
+                    "font_size": max_size,
+                    "page_number": page_num,
+                    "style": "heading" if is_bold and max_size > 12.0 else "",
+                    "top": line_top,
+                })
+
+            # Sort page elements by top coordinate to preserve natural reading order
+            page_elements.sort(key=lambda x: x["top"])
+            raw_elements.extend(page_elements)
+
+        if not raw_elements:
+            raise DocumentParseError("The uploaded PDF document contains no readable text or content")
+
+        if not doc_title:
+            doc_title = "Safety Management Plan"
+
+        # 1. Extract Table of Contents entries (if present)
+        toc_entries, toc_indices = extract_table_of_contents_entries(raw_elements)
+        toc_titles = {
+            re.sub(r"[^\w\s]", "", e["title"]).strip().lower()
+            for e in toc_entries
+            if e.get("title")
+        }
+
+        # 2. Classify elements as headings or body content
+        classified_items: list[dict] = []
+        body_elements = [el for idx, el in enumerate(raw_elements) if idx not in toc_indices]
+
+        for el in body_elements:
+            if el["type"] == "paragraph":
+                is_head, num, title, level, conf, is_ambig = _is_likely_heading(el, toc_titles)
+                page_num = el.get("page_number")
+                if is_head and toc_entries:
+                    norm_t = re.sub(r"[^\w\s]", "", title).strip().lower()
+                    matching_toc = next(
+                        (t for t in toc_entries if re.sub(r"[^\w\s]", "", t["title"]).strip().lower() == norm_t),
+                        None,
+                    )
+                    if matching_toc:
+                        if matching_toc.get("page_number"):
+                            page_num = matching_toc["page_number"]
+                        if matching_toc.get("level"):
+                            level = matching_toc["level"]
+                classified_items.append({
+                    "is_heading": is_head,
+                    "number": num,
+                    "title": title,
+                    "level": level,
+                    "text": el["text"],
+                    "page_number": page_num,
+                    "confidence": conf,
+                    "is_ambiguous": is_ambig,
+                })
+            else:
+                classified_items.append({
+                    "is_heading": False,
+                    "text": el["text"],
+                })
+
+        # 3. Build hierarchical tree from classified items
+        sections = build_hierarchy_tree(classified_items)
+
+        # Fallback if no sections detected from body but TOC exists
+        if not sections and toc_entries:
+            toc_classified = [
+                {
+                    "is_heading": True,
+                    "number": e["number"],
+                    "title": e["title"],
+                    "level": e["level"],
+                    "text": "",
+                    "page_number": e.get("page_number"),
+                    "confidence": 0.95,
+                    "is_ambiguous": False,
+                }
+                for e in toc_entries
+            ]
+            sections = build_hierarchy_tree(toc_classified)
+
+        # 4. Extract dynamic General Information fields
+        all_document_text = [el["text"] for el in raw_elements]
+        extracted_fields: list[ExtractedField] = []
+        seen_keys: set[str] = set()
+
+        combined_text = "\n".join(all_document_text)
+        detected_placeholders = _extract_placeholders(combined_text)
+
+        order_counter = 1
+        for key in detected_placeholders:
+            if key not in seen_keys:
+                seen_keys.add(key)
+                name = key.replace("_", " ").title()
+                field_type = "date" if "date" in key else "phone" if "phone" in key or "contact" in key else "text"
+                extracted_fields.append(
+                    ExtractedField(
+                        fieldKey=key,
+                        fieldName=name,
+                        fieldType=field_type,
+                        placeholder=f"Enter {name}",
+                        helpText=f"Dynamically populated value for {name}",
+                        isRequired=True,
+                        orderIndex=order_counter,
+                    )
+                )
+                order_counter += 1
+
+        for default_field in COMMON_SMP_FIELDS:
+            f_key = default_field["fieldKey"]
+            if f_key not in seen_keys:
+                seen_keys.add(f_key)
+                extracted_fields.append(
+                    ExtractedField(
+                        fieldKey=f_key,
+                        fieldName=default_field["fieldName"],
+                        fieldType=default_field["fieldType"],
+                        placeholder=default_field.get("placeholder"),
+                        helpText=default_field.get("helpText"),
+                        isRequired=default_field.get("isRequired", False),
+                        orderIndex=order_counter,
+                    )
+                )
+                order_counter += 1
+
+        return ParsedDocumentSectionsResponse(
+            documentTitle=doc_title,
+            generalInformationFields=extracted_fields,
+            sections=sections,
+            tableOfContents=toc_entries,
+        )
+    finally:
+        pdf.close()
+
+
+def parse_pdf_sections_bytes(content: bytes) -> ParsedDocumentSectionsResponse:
+    """Entry point for parsing raw PDF bytes into document sections."""
+    return parse_pdf_document_sections(io.BytesIO(content))
