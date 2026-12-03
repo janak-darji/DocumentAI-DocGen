@@ -11,6 +11,8 @@ from app.schemas.render import RenderSwmsRequest
 from app.services.swms_renderer import (
     BULLET_HANGING_INDENT,
     BULLET_LEFT_INDENT,
+    _generate_pyramid_image_bytes,
+    _load_pyramid_font,
     render_swms_document_bytes,
     resolve_template_path,
 )
@@ -428,4 +430,28 @@ def test_render_swms_nsw_legislation_defaults_when_empty() -> None:
     assert "Confined Spaces 2022" in t2_text
     assert "Mentally Healthy Workplaces Codes of Practice" in t2_text
     assert "Managing Psychosocial Hazards at work" in t2_text
+
+
+def test_pyramid_font_fallback_preserves_requested_size(monkeypatch) -> None:
+    from PIL import Image
+
+    fallback_large = _load_pyramid_font(26, font_paths=("/nonexistent/font.ttf",))
+    fallback_small = _load_pyramid_font(21, font_paths=("/nonexistent/font.ttf",))
+
+    bbox_large = fallback_large.getbbox("ACT")
+    bbox_small = fallback_small.getbbox("AUSTRALIAN STANDARDS")
+    # Default un-sized 10px bitmap font produces ~7px tall glyphs; sized fallback must be ~15px+.
+    assert (bbox_large[3] - bbox_large[1]) >= 14
+    assert (bbox_small[3] - bbox_small[1]) >= 12
+    assert (bbox_small[2] - bbox_small[0]) >= 200
+
+    monkeypatch.setattr(
+        "app.services.swms_renderer._load_pyramid_font",
+        lambda size: _load_pyramid_font(size, font_paths=()),
+    )
+    png_bytes = _generate_pyramid_image_bytes()
+    assert png_bytes.startswith(b"\x89PNG")
+    with Image.open(io.BytesIO(png_bytes)) as img:
+        assert img.size == (900, 420)
+
 

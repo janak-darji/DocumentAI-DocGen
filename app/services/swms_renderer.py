@@ -208,6 +208,43 @@ def _fill_header_table(document: Document, request: RenderSwmsRequest) -> None:
             document.paragraphs[0].text = f"SAFE WORK METHOD STATEMENT (SWMS)\n{title_text}"
 
 
+_PYRAMID_FONT_PATHS: tuple[str, ...] = (
+    "C:/Windows/Fonts/arialbd.ttf",
+    "C:/Windows/Fonts/arial.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "/Library/Fonts/Arial Bold.ttf",
+)
+
+
+def _load_pyramid_font(
+    size: int,
+    font_paths: tuple[str, ...] = _PYRAMID_FONT_PATHS,
+) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """Loads a scalable sans-serif font for the legislation hierarchy pyramid across OSes."""
+    for path in font_paths:
+        if os.path.isfile(path):
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                continue
+
+    # Pillow 10.1+ embeds a scalable FreeType font in load_default(size=...);
+    # without size it renders at a tiny 10px default.
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
 def _generate_pyramid_image_bytes() -> bytes:
     width = 900
     height = 420
@@ -216,25 +253,6 @@ def _generate_pyramid_image_bytes() -> bytes:
 
     blue_color = (43, 114, 186)
     text_color = (20, 60, 110)
-
-    font_large = None
-    font_small = None
-    font_paths = [
-        "C:/Windows/Fonts/arialbd.ttf",
-        "C:/Windows/Fonts/arial.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    ]
-    for p in font_paths:
-        if os.path.isfile(p):
-            try:
-                font_large = ImageFont.truetype(p, 26)
-                font_small = ImageFont.truetype(p, 21)
-                break
-            except Exception:
-                pass
-    if not font_large:
-        font_large = ImageFont.load_default()
-        font_small = font_large
 
     tiers = [
         "ACT",
@@ -270,13 +288,26 @@ def _generate_pyramid_image_bytes() -> bytes:
         draw.line([(x_left, y), (x_right, y)], fill=blue_color, width=3)
 
     for i, text in enumerate(tiers):
-        y_center = top_y + (i + 0.5) * tier_height
-        font = font_large if len(text) <= 12 else font_small
-        bbox = draw.textbbox((0, 0), text, font=font)
+        # Slight downward nudge in the apex tier gives "ACT" comfortable horizontal clearance.
+        y_center = top_y + (i + 0.5) * tier_height + (4 if i == 0 else 0)
+        target_size = 26 if len(text) <= 12 else 21
+        font = None
+        bbox = (0, 0, 0, 0)
+
+        # Shrink slightly if a wider fallback font (e.g. DejaVuSans-Bold) would cross the sloped border.
+        for candidate_size in range(target_size, 11, -1):
+            font = _load_pyramid_font(candidate_size)
+            bbox = draw.textbbox((0, 0), text, font=font)
+            tw = bbox[2] - bbox[0]
+            y_pos = y_center - (bbox[1] + bbox[3]) / 2
+            glyph_top_y = y_pos + bbox[1]
+            available_w = max(0.0, 2 * base_half_w * ((glyph_top_y - top_y) / total_h) - 10)
+            if tw <= available_w or candidate_size == 12:
+                break
+
         tw = bbox[2] - bbox[0]
-        th = bbox[3] - bbox[1]
-        x_pos = apex_x - tw / 2
-        y_pos = y_center - th / 2 - 2
+        x_pos = apex_x - tw / 2 - bbox[0]
+        y_pos = y_center - (bbox[1] + bbox[3]) / 2
         draw.text((x_pos, y_pos), text, fill=text_color, font=font)
 
     buf = io.BytesIO()
